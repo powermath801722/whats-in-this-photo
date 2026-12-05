@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>What's in this photo? - offline AI object detector</title>
+  <style>
+    :root { --ink: #1a1a1a; --muted: #5b6270; --line: #d9dde3; --soft: #f3f5f8; --accent: #1f6feb; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; color: var(--ink); background: #fff;
+           max-width: 960px; margin: 28px auto; padding: 0 20px; }
+    h1 { margin: 0 0 4px; font-size: 28px; }
+    .sub { color: var(--muted); margin: 0 0 16px; }
+    #status { background: var(--soft); border-radius: 8px; padding: 10px 14px; font-size: 14px; }
+    #status.error { background: #fde8e8; color: #8a1c1c; }
+    .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 14px 0; }
+    button, label.file { font-size: 15px; padding: 9px 18px; border-radius: 8px; border: 0; cursor: pointer;
+                         background: var(--accent); color: #fff; }
+    button.secondary { background: #e9edf3; color: var(--ink); }
+    button:disabled { background: #a9c1ea; cursor: not-allowed; }
+    label.file input { display: none; }
+    .slider { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+    #drop { border: 2px dashed var(--line); border-radius: 12px; min-height: 280px; display: flex;
+            align-items: center; justify-content: center; position: relative; overflow: hidden; background: #fafbfc; }
+    #drop.dragging { border-color: var(--accent); background: #eef4ff; }
+    #hint { color: var(--muted); text-align: center; padding: 20px; }
+    canvas { max-width: 100%; height: auto; display: none; }
+    .layout { display: grid; grid-template-columns: 1fr 260px; gap: 18px; margin-top: 4px; }
+    @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+    .panel { background: var(--soft); border-radius: 12px; padding: 14px; font-size: 14px; }
+    .panel h2 { font-size: 16px; margin: 0 0 8px; }
+    .count { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
+    .swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+    .count b { margin-left: auto; }
+    .empty { color: var(--muted); }
+    footer { color: var(--muted); font-size: 12px; margin-top: 22px; }
+  </style>
+</head>
+<body>
+  <h1>What's in this photo?</h1>
+  <p class="sub">An AI object detector that runs on <b>this computer, inside this tab</b>, from the files in this folder. Your photo is never uploaded anywhere.</p>
+  <p id="status">Starting up...</p>
+
+  <div class="controls">
+    <label class="file" id="pickLabel">Choose a photo<input type="file" id="picker" accept="image/*" disabled></label>
+    <button class="secondary" id="sample" disabled>Try a sample photo</button>
+    <div class="slider">
+      Confidence
+      <input type="range" id="threshold" min="0.5" max="0.99" step="0.01" value="0.9">
+      <span id="thresholdValue">90%</span>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div id="drop">
+      <div id="hint">Drop a photo here, or use the buttons above.<br>Works best with everyday things: people, pets, cars, food, furniture, phones...</div>
+      <canvas id="canvas"></canvas>
+    </div>
+    <div class="panel">
+      <h2>Inventory</h2>
+      <div id="counts" class="empty">No photo yet.</div>
+    </div>
+  </div>
+
+  <footer>Model: <span id="modelName"></span> (detects the 80 everyday object types of the COCO dataset) &middot;
+    Self-contained build: the model, Transformers.js and ONNX Runtime are all in this folder - no Hugging Face, no CDN,
+    no server. Versions are pinned in MANIFEST.json.</footer>
+
+  <!-- Everything the app needs, packed into plain script files next to this page. Plain <script src> files are the
+       one kind of file Chrome will load for a page you double-click (file://), and they work on any web host too. -->
+  <script src="app-data/transformers.js"></script>   <!-- Transformers.js library (source code as text) -->
+  <script src="app-data/onnxruntime.js"></script>    <!-- ONNX Runtime engine (loader + WebAssembly, base64) -->
+  <script src="app-data/model.js"></script>          <!-- the model files (base64) -->
+  <script src="app-data/sample.js"></script>         <!-- the sample photo -->
+
+  <script type="module">
+    // 1) Unpack the library and the engine in memory. Nothing is downloaded from the internet.
+    const DATA = window.APP_DATA;
+    if (!DATA || !DATA.transformers || !DATA.ortWasm || !DATA.files) {
+      document.getElementById('status').textContent = 'Missing files: keep index.html next to its app-data folder.';
+      throw new Error('app-data not loaded');
+    }
+    const bytesFromBase64 = async (b64) =>                          // the browser's own fast base64 decoder
+      new Uint8Array(await (await fetch('data:application/octet-stream;base64,' + b64)).arrayBuffer());
+    const blobURL = (text) => URL.createObjectURL(new Blob([text], { type: 'text/javascript' }));
+
+    const { pipeline, env } = await import(blobURL(DATA.transformers));
+
+    // The model files, keyed by their path inside the folder ("models/Xenova/detr-resnet-50/config.json", ...)
+    const modelFiles = {};
+    for (const [path, b64] of Object.entries(DATA.files)) modelFiles[path] = bytesFromBase64(b64);
+    const normalize = (url) => String(url).replace(/^(\.\/|\/)+/, '');
+
+    env.allowRemoteModels = false;                                   // never contact the Hugging Face Hub
+    env.allowLocalModels = true;                                     // "local" = the files packed in app-data/model.js
+    env.localModelPath = 'models/';
+    env.useBrowserCache = false;                                     // everything is in memory already
+    env.useWasmCache = false;
+    env.fetch = async (url, init = {}) => {
+      const key = normalize(url);
+      if (key.startsWith('models/')) {                                // model files are served from memory
+        return key in modelFiles
+          ? new Response(await modelFiles[key], { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+          : new Response(null, { status: 404 });                     // optional files this model doesn't have
+      }
+      // Anything else (your own photos as blob: URLs, the sample as a data: URL). Headers are passed as a plain object
+      // because some browser extensions copy fetch requests with postMessage(), which cannot copy a Headers object.
+      const headers = init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : init.headers;
+      return fetch(url, { ...init, headers });
+    };
+    env.backends.onnx.wasm.wasmBinary = (await bytesFromBase64(DATA.ortWasm)).buffer;   // the engine itself
+    env.backends.onnx.wasm.wasmPaths = { mjs: blobURL(DATA.ortMjs) };                     // its small JS loader
+    env.backends.onnx.wasm.numThreads = 1;                           // a double-clicked page can't use multi-threading
+
+    // 2) Which model to run. Colab fills these two lines in for you.
+    const TASK  = 'object-detection';
+    const MODEL = 'Xenova/detr-resnet-50';
+    const SAMPLE_URL = DATA.sample;                                  // the sample photo (a data: URL from app-data/sample.js)
+
+    const statusEl = document.getElementById('status');
+    const picker = document.getElementById('picker');
+    const sampleBtn = document.getElementById('sample');
+    const slider = document.getElementById('threshold');
+    const sliderValue = document.getElementById('thresholdValue');
+    const drop = document.getElementById('drop');
+    const hint = document.getElementById('hint');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const countsEl = document.getElementById('counts');
+    document.getElementById('modelName').textContent = MODEL;
+
+    let detector = null;          // the AI model, once it is loaded
+    let currentImage = null;      // the photo being shown
+    let detections = [];          // everything the model found, at a low threshold
+    const MIN_SCORE = 0.5;        // ask the model for everything above 50%; the slider filters from there
+
+    // 3) Load the model from this folder and get it ready.
+    try {
+      statusEl.textContent = 'Loading the model from this folder (about 43 MB) - this takes a few seconds...';
+      detector = await pipeline(TASK, MODEL, {
+        dtype: 'q8',                                                 // = onnx/model_quantized.onnx, the file stored in models/
+        // No progress_callback on purpose: for local files, Transformers.js would fetch every file one extra time
+        // just to measure it for a progress bar - doubling the 43 MB download on a slow or hosted connection.
+      });
+      statusEl.textContent = 'Model ready. Choose a photo, drop one in the box, or try the sample.';
+      picker.disabled = false;
+      sampleBtn.disabled = false;
+    } catch (err) {
+      statusEl.className = 'error';
+      statusEl.textContent = 'Could not load the model: ' + err.message;
+    }
+
+    // 4) Run the model on a photo (a blob: URL for local files, or a web URL for the sample).
+    async function detect(url) {
+      if (!detector) return;
+      picker.disabled = sampleBtn.disabled = true;
+      statusEl.className = '';
+      statusEl.textContent = 'Looking at the photo...';
+      try {
+        currentImage = await loadImage(url);
+        hint.style.display = 'none';
+        canvas.style.display = 'block';
+        drawResults();                                             // show the photo right away
+        const started = performance.now();
+        detections = await detector(url, { threshold: MIN_SCORE }); // [{label, score, box:{xmin,ymin,xmax,ymax}}]
+        const ms = Math.round(performance.now() - started);
+        drawResults();
+        statusEl.textContent = 'Done in ' + ms + ' ms, on this device. Drag the confidence slider to see more or fewer objects.';
+      } catch (err) {
+        statusEl.className = 'error';
+        statusEl.textContent = 'Something went wrong: ' + err.message;
+      }
+      picker.disabled = sampleBtn.disabled = false;
+    }
+
+    function loadImage(url) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('the image could not be opened'));
+        img.src = url;
+      });
+    }
+
+    // 5) Draw the photo, a colored box for every object above the slider value, and the inventory.
+    const colorFor = (label) => {
+      let hash = 0;
+      for (const ch of label) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+      return 'hsl(' + Math.round((hash * 137.508) % 360) + ', 80%, 42%)';  // golden-angle spread: same label = same color, neighbours differ
+    };
+
+    function drawResults() {
+      if (!currentImage) return;
+      const threshold = Number(slider.value);
+      const shown = detections.filter((d) => d.score >= threshold);
+      canvas.width = currentImage.naturalWidth;
+      canvas.height = currentImage.naturalHeight;
+      ctx.drawImage(currentImage, 0, 0);
+
+      const lineWidth = Math.max(2, Math.round(canvas.width / 250));
+      const fontSize = Math.max(14, Math.round(canvas.width / 45));
+      ctx.font = '600 ' + fontSize + 'px system-ui, sans-serif';
+      for (const { label, score, box } of shown) {
+        const color = colorFor(label);
+        const w = box.xmax - box.xmin, h = box.ymax - box.ymin;
+        ctx.strokeStyle = color; ctx.lineWidth = lineWidth;
+        ctx.strokeRect(box.xmin, box.ymin, w, h);
+        const text = label + ' ' + Math.round(score * 100) + '%';
+        const tw = ctx.measureText(text).width + 10;
+        const ty = box.ymin > fontSize + 8 ? box.ymin - fontSize - 8 : box.ymin;
+        ctx.fillStyle = color; ctx.fillRect(box.xmin, ty, tw, fontSize + 8);
+        ctx.fillStyle = '#fff'; ctx.fillText(text, box.xmin + 5, ty + fontSize + 1);
+      }
+
+      const counts = {};
+      for (const d of shown) counts[d.label] = (counts[d.label] || 0) + 1;
+      const labels = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || a.localeCompare(b));
+      countsEl.className = labels.length ? '' : 'empty';
+      if (!labels.length) {
+        countsEl.textContent = detections.length ? 'Nothing above ' + Math.round(threshold * 100) + '% - lower the slider.' : 'Nothing found yet.';
+        return;
+      }
+      countsEl.innerHTML = '';
+      const total = document.createElement('div');
+      total.style.marginBottom = '8px';
+      total.textContent = shown.length + (shown.length === 1 ? ' object' : ' objects') + ' found:';
+      countsEl.appendChild(total);
+      for (const label of labels) {
+        const row = document.createElement('div');
+        row.className = 'count';
+        row.innerHTML = '<span class="swatch"></span><span class="name"></span><b></b>';
+        row.querySelector('.swatch').style.background = colorFor(label);
+        row.querySelector('.name').textContent = label;
+        row.querySelector('b').textContent = counts[label];
+        countsEl.appendChild(row);
+      }
+    }
+
+    // 6) Wire up the buttons, the slider, and drag-and-drop.
+    picker.addEventListener('change', () => {
+      if (picker.files[0]) detect(URL.createObjectURL(picker.files[0]));
+      picker.value = '';
+    });
+    sampleBtn.addEventListener('click', () => detect(SAMPLE_URL));
+    slider.addEventListener('input', () => {
+      sliderValue.textContent = Math.round(slider.value * 100) + '%';
+      drawResults();                                               // re-filter instantly, no need to run the model again
+    });
+    drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragging'); });
+    drop.addEventListener('dragleave', () => drop.classList.remove('dragging'));
+    drop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      drop.classList.remove('dragging');
+      const file = e.dataTransfer.files[0];
+      if (file && file.type.startsWith('image/') && detector) detect(URL.createObjectURL(file));
+    });
+  </script>
+</body>
+</html>

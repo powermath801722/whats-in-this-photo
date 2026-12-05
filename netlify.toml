@@ -1,0 +1,10 @@
+# Netlify settings: this is a plain static site, so there is nothing to build.
+[build]
+  publish = "."
+  command = ""
+
+# The model and engine files never change for a given commit, so let browsers cache them for a day.
+[[headers]]
+  for = "/app-data/*"
+  [headers.values]
+    Cache-Control = "public, max-age=86400"
